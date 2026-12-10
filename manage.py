@@ -288,6 +288,268 @@ def cleanup(a):
     git('worktree','remove',p)
     print('Worktreeのみ削除: '+str(p))
 
+def is_ancestor(ancestor, descendant):
+    result = git(
+        'merge-base',
+        '--is-ancestor',
+        ancestor,
+        descendant,
+        check=False
+    )
+
+    return result.returncode == 0
+
+
+def sync(a):
+    versions = load('versions')
+    fixes = load('fixes')
+    customizations = load('customizations')
+
+    version_map = {
+        row['version']: row
+        for row in versions
+    }
+
+    registered = {
+        row['id']: row
+        for row in fixes + customizations
+    }
+
+    # ローカルブランチ一覧を取得
+    branches = git(
+        'for-each-ref',
+        '--format=%(refname:short)',
+        'refs/heads/'
+    ).splitlines()
+
+    vendor_branches = [
+        ref for ref in branches
+        if ref.startswith('vendor/')
+    ]
+
+    release_branches = [
+        ref for ref in branches
+        if ref.startswith('release/')
+    ]
+
+    edit_branches = [
+        ref for ref in branches
+        if ref.startswith(('fix/', 'custom/'))
+    ]
+
+    # vendorブランチからバージョン情報を取得
+    vendor_commits = {}
+
+    for ref in vendor_branches:
+        version = ref.split('/', 1)[1]
+
+        vendor_commits[version] = oid(ref)
+
+        if version not in version_map:
+            row = {
+                'version': version,
+                'supported': True
+            }
+
+            versions.append(row)
+            version_map[version] = row
+
+            print(f'[ADD] {ref}')
+
+    # 修正・カスタマイズブランチのコミット取得
+    edit_commits = {
+        ref: oid(ref)
+        for ref in edit_branches
+    }
+
+    for ref, commit_id in edit_commits.items():
+        kind, edit_id = ref.split('/', 1)
+
+        # 登録済みの情報は上書きしない
+        if edit_id in registered:
+            current = registered[edit_id]
+
+            if current.get('commit') != commit_id:
+                print(
+                    f'[WARN] {ref}: '
+                    '台帳と最新コミットが異なります'
+                )
+
+            continue
+
+        # 修正元のvendorを特定
+        source_versions = [
+            version
+            for version, vendor_commit
+            in vendor_commits.items()
+            if is_ancestor(vendor_commit, commit_id)
+        ]
+
+        if len(source_versions) != 1:
+            print(
+                f'[WARN] {ref}: '
+                '修正元バージョンを特定できません'
+            )
+            continue
+
+        source_version = source_versions[0]
+
+        # 最新コミットの親を取得
+        parents = git(
+            'rev-list',
+            '--parents',
+            '-n',
+            '1',
+            commit_id
+        ).split()
+
+        if len(parents) != 2:
+            print(
+                f'[WARN] {ref}: '
+                '単一親コミットではありません'
+            )
+            continue
+
+        base_commit = parents[1]
+
+        # 修正前ブランチを推定
+        base_candidates = {
+            vendor_commits[source_version]
+        }
+
+        base_candidates.update(
+            other_commit
+            for other_ref, other_commit
+            in edit_commits.items()
+            if other_ref != ref
+            and other_commit != commit_id
+        )
+
+        if base_commit not in base_candidates:
+            print(
+                f'[WARN] {ref}: '
+                '修正元が不明、または複数修正コミットがあります'
+            )
+            continue
+
+        # 依存関係を特定
+        depends_on = [
+            other_ref.split('/', 1)[1]
+            for other_ref, other_commit
+            in edit_commits.items()
+            if other_ref != ref
+            and other_commit != commit_id
+            and other_commit == base_commit
+        ]
+
+        # コミットメッセージをタイトルに使用
+        title = git(
+            'log',
+            '-1',
+            '--format=%s',
+            commit_id
+        )
+
+        # 修正元バージョンを初期対象とする
+        targets = {source_version}
+
+        # releaseへの適用履歴を確認
+        for release_ref in release_branches:
+            version = release_ref.split('/', 1)[1]
+
+            if version not in vendor_commits:
+                continue
+
+            if is_ancestor(commit_id, release_ref):
+                targets.add(version)
+                continue
+
+            messages = git(
+                'log',
+                '--format=%B',
+                f'vendor/{version}..{release_ref}'
+            )
+
+            if (
+                f'(cherry picked from commit {commit_id})'
+                in messages
+            ):
+                targets.add(version)
+
+            elif (
+                f'PowerCMS-Apply: {edit_id} {commit_id}'
+                in messages
+            ):
+                targets.add(version)
+
+        # YAML登録情報
+        row = {
+            'id': edit_id,
+            'title': title,
+            'source_version': source_version,
+            'base_commit': base_commit,
+            'commit': commit_id,
+            'targets': sorted(targets),
+            'integrated_in': [],
+            'depends_on': sorted(set(depends_on))
+        }
+
+        if kind == 'fix':
+            fixes.append(row)
+        else:
+            customizations.append(row)
+
+        registered[edit_id] = row
+
+        print(
+            f'[ADD] {ref} '
+            f'source={source_version} '
+            f'targets={",".join(sorted(targets))}'
+        )
+
+    # 消失したブランチを確認
+    for kind, rows in [
+        ('fix', fixes),
+        ('custom', customizations)
+    ]:
+        for row in rows:
+            ref = f"{kind}/{row['id']}"
+
+            if ref not in branches:
+                print(f'[WARN] ブランチなし: {ref}')
+
+    # YAML出力
+    if a.dry_run:
+        print('\n--- versions.yml ---')
+        print(yaml.safe_dump(
+            {'versions': versions},
+            allow_unicode=True,
+            sort_keys=False
+        ))
+
+        print('\n--- fixes.yml ---')
+        print(yaml.safe_dump(
+            {'fixes': fixes},
+            allow_unicode=True,
+            sort_keys=False
+        ))
+
+        print('\n--- customizations.yml ---')
+        print(yaml.safe_dump(
+            {'customizations': customizations},
+            allow_unicode=True,
+            sort_keys=False
+        ))
+
+        print('[INFO] dry-run: ファイルは更新していません')
+
+    else:
+        save('versions', versions)
+        save('fixes', fixes)
+        save('customizations', customizations)
+
+        print('[SUCCESS] YAML同期完了')
+
 def main():
     if git('symbolic-ref','--short','HEAD')!='main': fail('管理ディレクトリはmainを使用')
     p=argparse.ArgumentParser(); sub=p.add_subparsers(dest='cmd',required=True)
